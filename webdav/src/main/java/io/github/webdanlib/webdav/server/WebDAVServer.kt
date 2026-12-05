@@ -116,13 +116,14 @@ enum class CancelState {
 //  Digest Auth Manager (embedded)
 // ─────────────────────────────────────────────────────────────
 @Suppress("SpellCheckingInspection")
-private object DigestAuthManager {
-    private const val REALM = "WebDAN"
-    private const val NONCE_VALIDITY_MS = 300_000L
-    private const val SESSION_IDLE_MS = 10_000L
-
-    // nonce -> creation timestamp
-    private val validNonces = ConcurrentHashMap<String, Long>()
+private class DigestAuthManager(private val config: Config) {
+    private companion object {
+        const val REALM = "WebDAN"
+        const val NONCE_VALIDITY_MS = 300_000L
+        const val SESSION_IDLE_MS = 10_000L
+    }
+    private val validNonces = ConcurrentHashMap<String, Long>() // nonce -> creation timestamp
+    private val authenticatedSessions = ConcurrentHashMap<String, SessionState>()// sessionKey (ip|userAgent) -> SessionState
 
     data class SessionState(
         val sessionKey: String,
@@ -130,17 +131,6 @@ private object DigestAuthManager {
         var isTransferring: Boolean, // when true the idle timer is paused
         var frozenRemainingMs: Long  // how much time was left when transfer started
     )
-
-    // sessionKey (ip|userAgent) -> SessionState
-    private val authenticatedSessions = ConcurrentHashMap<String, SessionState>()
-
-    private var username: String = "user"
-    private var password: String = "pass"
-
-    fun setCredentials(user: String, pass: String) {
-        username = user
-        password = pass
-    }
 
     // ── Nonce helpers ────────────────────────────────────────
 
@@ -179,6 +169,8 @@ private object DigestAuthManager {
         val nc = params["nc"] ?: "00000001"
         val cnonce = params["cnonce"] ?: ""
         val qop = params["qop"]
+        val username = config.authUsername()
+        val password = config.authPassword()
 
         if (user != username) return false
         if (!isNonceValid(nonce)) return false
@@ -265,7 +257,7 @@ private object DigestAuthManager {
     }
 
     /**
-     * Call when a file transfer completes or is cancelled.
+     * Call when a file transfer completes or is canceled.
      * Resumes the countdown from wherever it was frozen.
      */
     fun resumeTimer(sessionKey: String) {
@@ -304,7 +296,7 @@ abstract class FastHTTPD(
 
     init {
         // ── Replace the default one-thread-per-connection runner ──
-        // NanoHTTPD's DefaultAsyncRunner creates a brand new Thread
+        // NanoHTTPD's DefaultAsyncRunner creates a brand-new Thread
         // for every request. This causes GC pressure and context-switch
         // overhead under load.
         //
@@ -377,7 +369,7 @@ abstract class FastHTTPD(
             finalAccept.tcpNoDelay = true                 // no Nagle delay
             finalAccept.keepAlive = true                 // detect dead connections
         } catch (e: Exception) {
-            // Not fatal — just means OS didn't honour the hint
+            // Not fatal — just means OS didn't honor the hint
             Log.w("FastHTTPD", "Socket tuning failed (non-fatal): ${e.message}")
         }
 
@@ -437,9 +429,7 @@ class Server private constructor(
     private var isShuttingDown = false
     private val tag = "WebDAN:$port"
 
-    init {
-        DigestAuthManager.setCredentials(config.authUsername(), config.authPassword())
-    }
+    private val digestAuth = DigestAuthManager(config)
 
     companion object {
         private const val SERVER_NAME = "WebDAN"
@@ -522,12 +512,12 @@ class Server private constructor(
 
             val isAuthenticated = when {
                 isValidToken && isReadOnly -> true
-                DigestAuthManager.isSessionCached(sessionKey) -> true
-                authHeader.isNotEmpty() && DigestAuthManager.validateAuthorization(
+                digestAuth.isSessionCached(sessionKey) -> true
+                authHeader.isNotEmpty() && digestAuth.validateAuthorization(
                     authHeader,
                     session.method.name
                 ) -> {
-                    DigestAuthManager.cacheSession(sessionKey)
+                    digestAuth.cacheSession(sessionKey)
                     true
                 }
 
@@ -540,7 +530,7 @@ class Server private constructor(
                     MIME_PLAINTEXT,
                     "Authentication Required"
                 )
-                res.addHeader("WWW-Authenticate", DigestAuthManager.buildWwwAuthenticateHeader())
+                res.addHeader("WWW-Authenticate", digestAuth.buildWwwAuthenticateHeader())
                 res.addHeader("DAV", "1, 2")
                 return res
             }
@@ -566,10 +556,22 @@ class Server private constructor(
 
         val targetFile = result as? File
 
+        // Central 404: these methods only make sense on something that exists.
+        // PUT, MKCOL, LOCK, UNLOCK, OPTIONS are deliberately NOT listed because
+        // they work on paths that don't exist yet.
+        val needsExistingTarget = when (method) {
+            Method.GET, Method.HEAD, Method.PROPFIND, Method.PROPPATCH,
+            Method.DELETE, Method.MOVE, Method.COPY -> true
+            else -> false
+        }
+        if (needsExistingTarget && targetFile != null && !targetFile.exists()) {
+            return serveNotFound()
+        }
+
         return when (method) {
             Method.OPTIONS -> serveOptions()
             Method.PROPFIND -> when {
-                targetFile != null && targetFile.exists() -> servePropfind(targetFile, session)
+                targetFile != null -> servePropfind(targetFile, session)
                 else -> serveNotFound()
             }
 
@@ -602,8 +604,8 @@ class Server private constructor(
 
             Method.LOCK -> serveLock(uri)
             Method.UNLOCK -> newFixedLengthResponse(Response.Status.NO_CONTENT, MIME_PLAINTEXT, "")
-            Method.HEAD -> if (targetFile != null && targetFile.exists()) {
-                val res = newFixedLengthResponse(Response.Status.OK, "application/octet-stream", "")
+            Method.HEAD -> if (targetFile != null) {
+                val res = newFixedLengthResponse(Response.Status.OK, guessMime(targetFile), "")
                 res.addHeader("Content-Length", targetFile.length().toString())
                 res.addHeader("Accept-Ranges", "bytes")
                 res.addHeader("ETag", "\"${targetFile.lastModified()}-${targetFile.length()}\"")
@@ -650,7 +652,7 @@ class Server private constructor(
             val inputStream = session.inputStream
             val contentLength = session.headers["content-length"]?.toLong() ?: 0L
 
-            DigestAuthManager.pauseTimer(sessionKey)
+            digestAuth.pauseTimer(sessionKey)
 
             // If we're replacing an existing file, lock it immediately so a
             // DELETE arriving during or after a failed upload is blocked.
@@ -690,8 +692,14 @@ class Server private constructor(
                 }
             }
 
+            // ── Upload finished. Only now do we touch the real file. ──
+            // Until this point the original (if any) is untouched: all data went
+            // into tempFile. If the connection had dropped, we'd be in the
+            // "Transfer incomplete" branch below and the original would survive.
             if (tempFile.length() == contentLength || (contentLength == 0L && !isReplace)) {
-                if (target.exists()) target.delete()
+                // NOTE: no target.delete() here on purpose. Deleting before the
+                // swap would lose the original if the swap then fails.
+                // moveTempToTarget() handles replacing an existing file safely.
                 if (moveTempToTarget(tempFile, target)) {
                     if (isReplace) PersistenceGuard.clear(context, target.absolutePath)
                     config.onTransferComplete(target.name)
@@ -724,7 +732,7 @@ class Server private constructor(
             }
             newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message)
         } finally {
-            DigestAuthManager.resumeTimer(sessionKey)
+            digestAuth.resumeTimer(sessionKey)
         }
     }
 
@@ -796,8 +804,7 @@ class Server private constructor(
     private fun handleMove(session: IHTTPSession, target: File): Response {
         val destinationHeader = session.headers["destination"] ?: return serveNotFound()
         return try {
-            val decodedPath =
-                java.net.URLDecoder.decode(java.net.URL(destinationHeader).path, "UTF-8")
+            val decodedPath = java.net.URI(destinationHeader).path
 
             val destFile: File = when (val result = config.getObjects(decodedPath)) {
                 is File -> result
@@ -826,8 +833,7 @@ class Server private constructor(
     private fun handleCopy(session: IHTTPSession, target: File): Response {
         val destinationHeader = session.headers["destination"] ?: return serveNotFound()
         return try {
-            val decodedPath =
-                java.net.URLDecoder.decode(java.net.URL(destinationHeader).path, "UTF-8")
+            val decodedPath = java.net.URI(destinationHeader).path
 
             val destFile: File = when (val result = config.getObjects(decodedPath)) {
                 is File -> result
@@ -853,6 +859,7 @@ class Server private constructor(
     }
 
     private fun handleDelete(target: File): Response {
+
         val path = target.absolutePath
         if (target.isFile) {
             if (!PersistenceGuard.isSafeToDelete(context, path)) {
@@ -924,10 +931,6 @@ class Server private constructor(
     // ── File serving ─────────────────────────────────────────
 
     private fun serveFile(target: File, session: IHTTPSession): Response {
-        if (!target.exists()) {
-            return serveNotFound()
-        }
-
         val fileLength = target.length()
         val rangeHeader = session.headers["range"]
         val sessionKey = "${session.remoteIpAddress}|${session.headers["user-agent"]}"
@@ -970,11 +973,33 @@ class Server private constructor(
             var isPartial = false
 
             if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                isPartial = true
-                val range = rangeHeader.substring(6).split("-")
-                startOffset = range[0].toLongOrNull() ?: 0L
-                if (range.size > 1 && range[1].isNotEmpty()) {
-                    endOffset = range[1].toLongOrNull() ?: (fileLength - 1)
+                // Only the first range is supported; multi-range falls back to the first.
+                val spec = rangeHeader.substring(6).substringBefore(",").trim()
+                val dash = spec.indexOf('-')
+                val first = if (dash > 0) spec.substring(0, dash).toLongOrNull() else null
+                val last = if (dash >= 0) spec.substring(dash + 1).toLongOrNull() else null
+
+                when {
+                    // "bytes=100-" or "bytes=100-199"
+                    first != null -> {
+                        startOffset = first
+                        if (last != null) endOffset = min(last, fileLength - 1)
+                        isPartial = true
+                    }
+                    // "bytes=-500" means the LAST 500 bytes
+                    last != null -> {
+                        startOffset = maxOf(0L, fileLength - last)
+                        isPartial = true
+                    }
+                    // anything malformed: ignore the header and send the whole file
+                }
+
+                if (isPartial && (startOffset >= fileLength || startOffset > endOffset)) {
+                    val res = newFixedLengthResponse(
+                        Response.Status.RANGE_NOT_SATISFIABLE, MIME_PLAINTEXT, ""
+                    )
+                    res.addHeader("Content-Range", "bytes */$fileLength")
+                    return res
                 }
             }
 
@@ -984,12 +1009,13 @@ class Server private constructor(
             val bufferedFis = BufferedInputStream(fis, FAST_BUFFER_SIZE)
             val path = target.absolutePath
 
-            if (!isPartial) DigestAuthManager.pauseTimer(sessionKey) // ← freeze idle countdown
+            if (!isPartial) digestAuth.pauseTimer(sessionKey) // ← freeze idle countdown
 
             val fileStream = object : FileInputStream(fis.fd) {
                 var totalBytesRead = 0L
                 var lastUpdateTime = 0L
                 var cancelled = false
+                var closed = false
 
                 override fun read(b: ByteArray, off: Int, len: Int): Int {
                     if (config.onTransferCancel(target.name, CancelState.CHECK)) {
@@ -1017,8 +1043,11 @@ class Server private constructor(
                 }
 
                 override fun close() {
+                    if (closed) return
+                    closed = true
+
                     bufferedFis.close()
-                    if (!isPartial) DigestAuthManager.resumeTimer(sessionKey)
+                    if (!isPartial) digestAuth.resumeTimer(sessionKey)
                     super.close()
 
                     when {
@@ -1049,7 +1078,7 @@ class Server private constructor(
             val status = if (isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
             val res = newFixedLengthResponse(
                 status,
-                "application/octet-stream",
+                guessMime(target),
                 fileStream,
                 dataToDeliver
             )
@@ -1225,6 +1254,14 @@ class Server private constructor(
     """.trimIndent()
     }
 
+    // Android's MimeTypeMap knows far more types than URLConnection does.
+    private fun guessMime(file: File): String {
+        val ext = file.extension.lowercase(Locale.ROOT)
+        return android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: java.net.URLConnection.guessContentTypeFromName(file.name)
+            ?: "application/octet-stream"
+    }
+
     private fun calculateMaxNodes(): Int {
         val runtime = Runtime.getRuntime()
         val usedMemory = runtime.totalMemory() - runtime.freeMemory()
@@ -1242,8 +1279,23 @@ class Server private constructor(
         return File(dir, ".~${UUID.randomUUID()}.tmp")
     }
 
+    /**
+     * Swaps a fully uploaded temp file into place.
+     * The temp file is created in the same folder as the target, so renameTo
+     * is a same-filesystem rename, which replaces an existing file in one
+     * step. The original is never in a "deleted but not yet replaced" state.
+     *
+     * Fallbacks only run if rename fails (rare, some devices/storage types):
+     *   2. delete the old file, then rename again
+     *   3. copy the bytes across
+     * Fallbacks 2 and 3 are NOT atomic, so they are a last resort.
+     */
     private fun moveTempToTarget(tempFile: File, target: File): Boolean {
         if (tempFile.renameTo(target)) return true
+
+        if (target.exists()) target.delete()
+        if (tempFile.renameTo(target)) return true
+
         return try {
             tempFile.inputStream().use { input ->
                 target.outputStream().use { output -> input.copyTo(output) }
